@@ -10,12 +10,14 @@ from urllib3.util.retry import Retry
 
 app = Flask(__name__)
 
-# 台灣彩券官方 API（由台彩官網前端使用）
-OFFICIAL_PAGE = "https://www." + "taiwanlottery.com/lotto/result/bingo_bingo/"
-API_BASE = "https://api." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/"
-LATEST_API = API_BASE + "LatestBingoResult"
-HISTORY_API = API_BASE + "BingoResult"
-
+# 台彩官方多節點 API（優先走 apislb 負載平衡節點，失敗自動切換主站）
+OFFICIAL_PAGE = "https://apislb." + "taiwanlottery" + ".com/lotto/result/bingo_bingo/"
+API_BASES = [
+    "https://apislb." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/",
+    "https://api." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/",
+]
+LATEST_API = API_BASES[0] + "LatestBingoResult"
+HISTORY_API = API_BASES[0] + "BingoResult"
 
 HEADERS = {
     "User-Agent": (
@@ -25,16 +27,22 @@ HEADERS = {
     ),
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Origin": "https://www.taiwanlottery.com",
+    "Origin": "https://apislb." + "taiwanlottery" + ".com",
     "Referer": OFFICIAL_PAGE,
+    "Sec-Ch-Ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
 }
 
 
 def _create_session():
     session = requests.Session()
     retry = Retry(
-        total=3,
-        backoff_factor=0.6,
+        total=2,
+        backoff_factor=0.5,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET"],
     )
@@ -54,37 +62,43 @@ class LotteryAPIError(RuntimeError):
     """Official API or response-format error."""
 
 
-def _request_json(url, params=None):
-    try:
-        response = SESSION.get(url, params=params, headers=HEADERS, timeout=15)
-    except requests.RequestException as exc:
-        raise LotteryAPIError(f"連線台灣彩券官方 API 失敗：{exc}") from exc
+def _request_json(endpoint_name, params=None):
+    """自動輪詢 apislb 與 api 官方節點，降低海外主機被擋機率。"""
+    last_error = None
+    for base in API_BASES:
+        url = base + endpoint_name
+        try:
+            response = SESSION.get(url, params=params, headers=HEADERS, timeout=15)
+        except requests.RequestException as exc:
+            last_error = f"連線台彩節點失敗：{exc}"
+            continue
 
-    if response.status_code != 200:
-        raise LotteryAPIError(f"台灣彩券官方 API HTTP {response.status_code}")
+        if response.status_code != 200:
+            last_error = f"台灣彩券官方 API HTTP {response.status_code}"
+            continue
 
-    content_type = response.headers.get("Content-Type", "").lower()
-    body = response.text.lstrip()
-    if "json" not in content_type and not body.startswith("{"):
-        raise LotteryAPIError(
-            "官方 API 回傳的不是 JSON（可能是網站維護頁或暫時性阻擋）。"
-            f"Content-Type={content_type or 'unknown'}"
-        )
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise LotteryAPIError("官方 API 回應內容不是有效 JSON。") from exc
+        content_type = response.headers.get("Content-Type", "").lower()
+        body = response.text.lstrip()
+        if "json" not in content_type and not body.startswith("{"):
+            last_error = "官方 API 回傳的不是 JSON（可能是維護頁或阻擋）。"
+            continue
 
-    if not isinstance(payload, dict):
-        raise LotteryAPIError("官方 API JSON 格式錯誤：最外層不是物件。")
-    if payload.get("rtCode") != 0:
-        raise LotteryAPIError(
-            f"台灣彩券官方 API 回報錯誤：{payload.get('rtMsg') or payload.get('rtCode')}"
-        )
-    content = payload.get("content")
-    if not isinstance(content, dict):
-        raise LotteryAPIError("官方 API JSON 缺少 content 物件。")
-    return content
+        try:
+            payload = response.json()
+        except ValueError:
+            last_error = "官方 API 回應內容不是有效 JSON。"
+            continue
+
+        if (
+            isinstance(payload, dict)
+            and payload.get("rtCode") == 0
+            and isinstance(payload.get("content"), dict)
+        ):
+            return payload["content"]
+
+        last_error = f"台彩 API 回報錯誤：{payload.get('rtMsg') or payload.get('rtCode')}"
+
+    raise LotteryAPIError(last_error or "無法從台灣彩券官方節點取得資料。")
 
 
 def _int_number(value, field):
@@ -128,11 +142,7 @@ def _extract_date_time(item, fallback_date=""):
 
 
 def _fill_missing_draw_times(draws, latest):
-    """
-    確保每一期都有精確的開獎日期與時間 (HH:MM)。
-    台彩賓果賓果每日 07:05 起每 5 分鐘開獎一次（至 23:55，共 203 期）。
-    若歷史 API 項目缺少時分，依最新一期基準時間與期別差精準反推。
-    """
+    """補齊每一期的開獎日期與時間 (HH:MM)。"""
     latest_term = int(latest["term"])
     latest_dt = None
     if latest.get("date") and latest.get("time"):
@@ -196,7 +206,7 @@ def _parse_bingo_item(item, fallback_date="", fallback_time=""):
 
 
 def fetch_latest_draw():
-    content = _request_json(LATEST_API)
+    content = _request_json("LatestBingoResult")
     post = content.get("lotteryBingoLatestPost")
     if not isinstance(post, dict):
         raise LotteryAPIError("最新開獎 API 缺少 lotteryBingoLatestPost。")
@@ -233,7 +243,7 @@ def fetch_draws(force=False):
             break
         query_date = (latest_date - timedelta(days=day_offset)).isoformat()
         content = _request_json(
-            HISTORY_API,
+            "BingoResult",
             params={
                 "openDate": query_date,
                 "pageNum": 1,
@@ -509,10 +519,9 @@ def api_refresh():
 def api_health():
     return jsonify({
         "ok": True,
-        "version": "6.3.1",
-        "message": "Flask API is running",
-    }), 200
 
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+"version": "6.3.2",
+"message": "Flask API is running",
+}), 200
+if name == "main":
+app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
