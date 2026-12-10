@@ -4,47 +4,67 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import os
 import time
-
-from curl_cffi import requests as cffi_req
+import requests
 
 app = Flask(__name__)
 
-NODES = ["https://apislb." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/", "https://api." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/"]
-OFFICIAL_PAGE = "https://apislb." + "taiwanlottery" + ".com/lotto/result/bingo_bingo/"
-LATEST_API = NODES[0] + "LatestBingoResult"
+# 台灣彩券官方 API（由台彩官網前端使用）
+OFFICIAL_PAGE = "https://www.taiwanlottery.com/lotto/result/bingo_bingo/"
+API_BASE = "https://api.taiwanlottery.com/TLCAPIWeB/Lottery/"
+LATEST_API = API_BASE + "LatestBingoResult"
+HISTORY_API = API_BASE + "BingoResult"
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; BingoBingoStats/6.2.1; +https://www.taiwanlottery.com/)",
+    "Accept": "application/json",
+    "Referer": OFFICIAL_PAGE,
+}
+SESSION = requests.Session()
 CACHE = {"updated": 0.0, "draws": []}
-CACHE_SECONDS = 45
+CACHE_SECONDS = 60
 TAIPEI = ZoneInfo("Asia/Taipei")
 
-class LotteryAPIError(RuntimeError):
-    pass
 
-def _request_json(endpoint_name, params=None):
-    headers = {
-        "Accept": "application/json, text/plain, */*",
-        "Referer": OFFICIAL_PAGE,
-    }
-    last_err = ""
-    for host in NODES:
-        try:
-            r = cffi_req.get(
-                host + endpoint_name,
-                params=params,
-                headers=headers,
-                impersonate="chrome",
-                timeout=15,
-            )
-            if r.status_code != 200:
-                last_err = f"HTTP {r.status_code}"
-                continue
-            data = r.json()
-            if isinstance(data, dict) and data.get("rtCode") == 0:
-                return data["content"]
-            last_err = f"API代碼異常: {data.get('rtMsg') or data.get('rtCode')}"
-        except Exception as exc:
-            last_err = f"節點解析失敗 ({exc})"
-            continue
-    raise LotteryAPIError(f"無法取得官方資料：{last_err}")
+class LotteryAPIError(RuntimeError):
+    """Official API or response-format error."""
+
+
+def _request_json(url, params=None):
+    full_url = url if url.startswith("http") else API_BASE + url
+    try:
+        response = SESSION.get(full_url, params=params, headers=HEADERS, timeout=15)
+    except requests.RequestException as exc:
+        raise LotteryAPIError(f"連線台灣彩券官方 API 失敗：{exc}") from exc
+
+
+    if response.status_code != 200:
+        raise LotteryAPIError(f"台灣彩券官方 API HTTP {response.status_code}")
+
+    content_type = response.headers.get("Content-Type", "").lower()
+    # Prevent HTML error pages from surfacing as the browser's
+    # "Unexpected token '<'" JSON parsing error.
+    body = response.text.lstrip()
+    if "json" not in content_type and not body.startswith("{"):
+        raise LotteryAPIError(
+            "官方 API 回傳的不是 JSON（可能是網站錯誤頁或暫時性阻擋）。"
+            f"Content-Type={content_type or 'unknown'}"
+        )
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise LotteryAPIError("官方 API 回應內容不是有效 JSON。") from exc
+
+    if not isinstance(payload, dict):
+        raise LotteryAPIError("官方 API JSON 格式錯誤：最外層不是物件。")
+    if payload.get("rtCode") != 0:
+        raise LotteryAPIError(
+            f"台灣彩券官方 API 回報錯誤：{payload.get('rtMsg') or payload.get('rtCode')}"
+        )
+    content = payload.get("content")
+    if not isinstance(content, dict):
+        raise LotteryAPIError("官方 API JSON 缺少 content 物件。")
+    return content
+
 
 
 
