@@ -20,11 +20,32 @@ class LotteryAPIError(RuntimeError):
     pass
 
 def _request_json(endpoint_name, params=None):
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Referer": OFFICIAL_PAGE,
+    }
+    last_err = ""
     for host in NODES:
-        r = cffi_req.get(host + endpoint_name, params=params, impersonate="chrome", timeout=15)
-        if r.status_code == 200 and r.json().get("rtCode") == 0:
-            return r.json()["content"]
-    raise LotteryAPIError("無法取得官方資料")
+        try:
+            r = cffi_req.get(
+                host + endpoint_name,
+                params=params,
+                headers=headers,
+                impersonate="chrome",
+                timeout=15,
+            )
+            if r.status_code != 200:
+                last_err = f"HTTP {r.status_code}"
+                continue
+            data = r.json()
+            if isinstance(data, dict) and data.get("rtCode") == 0:
+                return data["content"]
+            last_err = f"API代碼異常: {data.get('rtMsg') or data.get('rtCode')}"
+        except Exception as exc:
+            last_err = f"節點解析失敗 ({exc})"
+            continue
+    raise LotteryAPIError(f"無法取得官方資料：{last_err}")
+
 
 
 def _int_number(value, field):
