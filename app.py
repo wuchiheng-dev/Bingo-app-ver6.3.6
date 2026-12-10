@@ -7,6 +7,8 @@ import time
 
 from curl_cffi import requests as cffi_req
 
+app = Flask(__name__)
+
 NODES = ["https://apislb." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/", "https://api." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/"]
 OFFICIAL_PAGE = "https://apislb." + "taiwanlottery" + ".com/lotto/result/bingo_bingo/"
 LATEST_API = NODES[0] + "LatestBingoResult"
@@ -152,7 +154,10 @@ def fetch_latest_draw():
         fallback_date=date_time[:10],
         fallback_time=date_time[11:16],
     )
+
+
 def fetch_draws(force=False):
+
     now = time.time()
     if not force and CACHE["draws"] and now - CACHE["updated"] < CACHE_SECONDS:
         return CACHE["draws"], ""
