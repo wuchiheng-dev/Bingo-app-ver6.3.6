@@ -519,9 +519,11 @@ def api_refresh():
 def api_health():
     return jsonify({
         "ok": True,
+        "version": "6.3.6",
+        "message": "Flask API is running",
+    }), 200
 
-"version": "6.3.2",
-"message": "Flask API is running",
-}), 200
-if name == "main":
-app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+
