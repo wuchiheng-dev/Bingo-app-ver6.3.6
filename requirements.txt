@@ -2,3 +2,4 @@ Flask>=3.0,<4
 requests>=2.31,<3
 gunicorn>=21,<24
 pytest>=8,<9
+curl_cffi>=0.7.0

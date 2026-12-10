@@ -4,101 +4,25 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import os
 import time
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
-app = Flask(__name__)
+from curl_cffi import requests as cffi_req
 
-# 台彩官方多節點 API（優先走 apislb 負載平衡節點，失敗自動切換主站）
+NODES = ["https://apislb." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/", "https://api." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/"]
 OFFICIAL_PAGE = "https://apislb." + "taiwanlottery" + ".com/lotto/result/bingo_bingo/"
-API_BASES = [
-    "https://apislb." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/",
-    "https://api." + "taiwanlottery" + ".com/TLCAPIWeB/Lottery/",
-]
-LATEST_API = API_BASES[0] + "LatestBingoResult"
-HISTORY_API = API_BASES[0] + "BingoResult"
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Origin": "https://apislb." + "taiwanlottery" + ".com",
-    "Referer": OFFICIAL_PAGE,
-    "Sec-Ch-Ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-}
-
-
-def _create_session():
-    session = requests.Session()
-    retry = Retry(
-        total=2,
-        backoff_factor=0.5,
-        status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET"],
-    )
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
-    return session
-
-
-SESSION = _create_session()
+LATEST_API = NODES[0] + "LatestBingoResult"
 CACHE = {"updated": 0.0, "draws": []}
 CACHE_SECONDS = 45
 TAIPEI = ZoneInfo("Asia/Taipei")
 
-
 class LotteryAPIError(RuntimeError):
-    """Official API or response-format error."""
-
+    pass
 
 def _request_json(endpoint_name, params=None):
-    """自動輪詢 apislb 與 api 官方節點，降低海外主機被擋機率。"""
-    last_error = None
-    for base in API_BASES:
-        url = base + endpoint_name
-        try:
-            response = SESSION.get(url, params=params, headers=HEADERS, timeout=15)
-        except requests.RequestException as exc:
-            last_error = f"連線台彩節點失敗：{exc}"
-            continue
-
-        if response.status_code != 200:
-            last_error = f"台灣彩券官方 API HTTP {response.status_code}"
-            continue
-
-        content_type = response.headers.get("Content-Type", "").lower()
-        body = response.text.lstrip()
-        if "json" not in content_type and not body.startswith("{"):
-            last_error = "官方 API 回傳的不是 JSON（可能是維護頁或阻擋）。"
-            continue
-
-        try:
-            payload = response.json()
-        except ValueError:
-            last_error = "官方 API 回應內容不是有效 JSON。"
-            continue
-
-        if (
-            isinstance(payload, dict)
-            and payload.get("rtCode") == 0
-            and isinstance(payload.get("content"), dict)
-        ):
-            return payload["content"]
-
-        last_error = f"台彩 API 回報錯誤：{payload.get('rtMsg') or payload.get('rtCode')}"
-
-    raise LotteryAPIError(last_error or "無法從台灣彩券官方節點取得資料。")
+    for host in NODES:
+        r = cffi_req.get(host + endpoint_name, params=params, impersonate="chrome", timeout=15)
+        if r.status_code == 200 and r.json().get("rtCode") == 0:
+            return r.json()["content"]
+    raise LotteryAPIError("無法取得官方資料")
 
 
 def _int_number(value, field):
@@ -526,4 +450,3 @@ def api_health():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
-
